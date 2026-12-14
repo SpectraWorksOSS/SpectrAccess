@@ -144,7 +144,7 @@ class _EntryRange(io.RawIOBase):
     pixel arrays are never accessed while choosing entries. A server that
     ignores Range is rejected rather than downloading a complete repeat cycle.
     """
-    block_size = 65536
+    block_size = 128 * 1024
 
     def __init__(self, product, entry):
         self.product, self.entry, self.position = product, entry, 0
