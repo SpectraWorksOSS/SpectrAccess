@@ -30,6 +30,9 @@ from spectraccess.core.schema import frame_from_records
 
 try:
     import eumdac
+    from eumdac.errors import eumdac_raise_for_status
+    from eumdac.product import ProductError
+    from urllib3.exceptions import ProtocolError, ReadTimeoutError
     import hdf5plugin  # Registers the provider's FCIDECOMP (JPEG-LS) HDF5 filter.
     # NetCDF4 can use a separate HDF5 library from h5py (notably in wheels).
     # Preserve caller plugin directories while exposing the bundled filter there.
@@ -145,6 +148,7 @@ class _EntryRange(io.RawIOBase):
     ignores Range is rejected rather than downloading a complete repeat cycle.
     """
     block_size = 128 * 1024
+    timeout = 30  # Seconds of inactivity, about ten times a typical range GET.
 
     def __init__(self, product, entry):
         self.product, self.entry, self.position = product, entry, 0
@@ -164,8 +168,28 @@ class _EntryRange(io.RawIOBase):
             raise ValueError("invalid HDF5 EOF address")
 
     def _range(self, start, end):
-        with self.product.open(entry=self.entry, chunk=(start, end)) as stream:
-            data = stream.read(end - start + 1)
+        # Product.open does not forward a timeout. Use the same EUMDAC
+        # endpoint and retry adapter for the request up to response headers.
+        store = self.product.datastore
+        url = store.urls.get("datastore", "download product", vars={
+            "collection_id": str(self.product.collection), "product_id": str(self.product),
+        })
+        headers = {**eumdac.common.headers, "Range": f"bytes={start}-{end - 1}"}
+        for attempt in range(2):
+            with eumdac.request.get(
+                url + "/entry", auth=store.token.auth, params={"name": self.entry},
+                headers=headers, stream=True, timeout=self.timeout,
+            ) as response:
+                eumdac_raise_for_status("Could not download FCI entry range", response, ProductError)
+                response.raw.decode_content = True
+                try:
+                    data = response.raw.read(end - start + 1)
+                    break
+                except (ProtocolError, ReadTimeoutError):
+                    # Streamed bodies are outside the adapter's retry loop.
+                    # Discard partial bytes and replay the entire range once.
+                    if attempt:
+                        raise
         if len(data) != end - start:
             raise RuntimeError("EUMETSAT entry byte-range response has unexpected length")
         return data

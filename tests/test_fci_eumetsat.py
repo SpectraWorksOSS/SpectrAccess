@@ -129,6 +129,57 @@ class DataStoreHTTP:
                 for r in self.calls if urlparse(r.url).path.endswith("/entry")]
 
 
+@pytest.mark.parametrize("phase", ["headers", "body"])
+def test_stalled_range_retries_same_bytes(monkeypatch, phase):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Event, Thread
+    from types import SimpleNamespace
+    from eumdac.product import Product
+
+    calls = []
+    release = Event()
+    expired = Event()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            calls.append((self.path, self.headers["Range"]))
+            first = len(calls) == 1
+            if first and phase == "headers":
+                if not release.wait(2):
+                    expired.set()
+                return
+            self.send_response(206)
+            self.send_header("Content-Length", "4")
+            self.send_header("Content-Disposition", 'attachment; filename="body.nc"')
+            self.end_headers()
+            if first:
+                self.wfile.write(b"xx")
+                release.wait(2)
+            else:
+                self.wfile.write(b"data")
+                release.set()
+
+    monkeypatch.setattr(mod._EntryRange, "timeout", 0.2, raising=False)
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        url = f"http://127.0.0.1:{server.server_port}/product"
+        store = SimpleNamespace(token=SimpleNamespace(auth=None),
+                                get_collection=lambda name: SimpleNamespace(_id=name),
+                                urls=SimpleNamespace(get=lambda *a, **kw: url))
+        reader = mod._EntryRange.__new__(mod._EntryRange)
+        reader.product = Product("collection", "cycle", store)
+        reader.entry = "body.nc"
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            assert reader._range(8, 12) == b"data"
+            assert not expired.is_set()
+            assert calls == [("/product/entry?name=body.nc", "bytes=8-11")] * 2
+        finally:
+            release.set()
+            server.shutdown()
+            thread.join()
+
+
 def test_spike_real_satpy(fixture):
     path = fixture / GENERATOR["filename"]("BODY", 1)
     handler = mod._l1_handler(path)
