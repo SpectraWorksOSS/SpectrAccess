@@ -154,18 +154,51 @@ def test_s2_solves_masked_pixels_in_blocks(tmp_path, monkeypatch):
     calls = []
     solve = s2._solve_block
 
-    def counted(*args):
+    def counted(*args, **kwargs):
         calls.append(len(args[-1]))
-        return solve(*args)
+        return solve(*args, **kwargs)
 
     monkeypatch.setattr(s2, "_solve_block", counted)
     monkeypatch.setattr(s2, "imaging_time", lambda *a, **kw: pytest.fail("scalar solve"))
     group = read_s2(root, bands=["B02"])["/measurements/r10m"]
     assert sum(calls) == np.count_nonzero(mask)
     assert len(calls) == 4
+    assert group.time.chunks is not None
+    assert np.isfinite(group.time.sel(detector=detectors[0]).isel(y=0, x=1).load().item())
     for name in ("time", "time_los_residual"):
         np.testing.assert_array_equal(np.isfinite(group[name].values[0]),
                                       group.detector.values[:, None, None] == mask)
+
+
+def test_s2_geometry_shared_with_distinct_sources(tmp_path, monkeypatch):
+    from spectraccess.core.imagery import raster as raster_module
+
+    builds = []
+    coordinates = raster_module._coordinates
+
+    def counted(*args):
+        builds.append(args[-1])
+        return coordinates(*args)
+
+    monkeypatch.setattr(raster_module, "_coordinates", counted)
+    group = read_s2(safe(tmp_path))["/measurements/r10m"]
+    assert builds == [(2, 2)]
+    for name in ("longitude", "latitude", "footprint_longitude", "footprint_latitude"):
+        layer = group[name]
+        assert isinstance(layer.data, np.ndarray)
+        assert np.isfinite(layer.values.flat[0])
+        assert layer[0, 0, 0].values.flat[0] == layer[1, 0, 0].values.flat[0]
+        assert np.shares_memory(layer[0].values, layer[1].values)
+        with pytest.raises(ValueError):
+            layer.values[0, 0, 0] = 99
+        edited = layer.copy(deep=True)
+        edited.values[0, 0, 0] = 99
+        assert edited.values[1, 0, 0].flat[0] != 99
+        sources = json.loads(layer.attrs["per_band_metadata"])
+        for band in group.band.values:
+            assert Path(sources[band]["source"]).name == f"test_{band}.jp2"
+    assert np.isfinite(group.longitude[0, 0, 0].item())
+    assert group.footprint_latitude[0, 0, 0, 1].item() == group.footprint_latitude[0, 0, 1, 0].item()
 
 
 def emit(tmp_path):

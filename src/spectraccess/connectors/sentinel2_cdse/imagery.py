@@ -242,7 +242,30 @@ def _nearest_knot(pos, ground, look):
     return index
 
 
-def _solve_block(orbit, pos, transformer, lon, lat, zenith, azimuth):
+def _decreasing_slope(orbit, k, d, look):
+    """Certify a single maximum (possibly an endpoint) across both cubics."""
+    # Acceleration is linear on each segment, so its norm peaks at an end.
+    h = np.diff(orbit.x)
+    left = 2*orbit.c[1]
+    right = left + 6*orbit.c[0]*h[:, None]
+    acc = np.maximum(np.linalg.norm(left, axis=1), np.linalg.norm(right, axis=1))
+    before, after = np.maximum(k-1, 0), np.minimum(k, len(h)-1)
+    span = np.maximum(h[before], h[after])
+    a = np.maximum(acc[before], acc[after])
+    v = orbit(orbit.x, 1)[k]
+    speed = np.sqrt(_dot(v, v))
+    fastest = speed + a*span
+    slowest = np.maximum(0., speed - a*span)
+    distance = np.sqrt(_dot(d, d)) + fastest*span
+    projection = _dot(d, look) - fastest*span
+    # Bound the derivative of the scaled slope from above. The two
+    # acceleration terms combine to a dot product with |d|^2 times the
+    # component of look perpendicular to d. (d.v)' = v.v + d.acc.
+    radial = np.abs(_dot(d, v)) + span*(fastest**2 + distance*a)
+    return a*distance**2 + fastest*radial < projection*slowest**2
+
+
+def _solve_block(orbit, pos, transformer, lon, lat, zenith, azimuth, *, velocities=None):
     ground = np.column_stack(transformer.transform(lon, lat, np.zeros_like(lon)))
     lo, la, z, a = np.radians([lon, lat, zenith, azimuth])
     east, north, up = np.sin(z)*np.sin(a), np.sin(z)*np.cos(a), np.cos(z)
@@ -254,6 +277,8 @@ def _solve_block(orbit, pos, transformer, lon, lat, zenith, azimuth):
     k = _nearest_knot(pos, ground, look)
     low, high = times[np.maximum(k-1, 0)], times[np.minimum(k+1, len(times)-1)]
     t = times[k]
+    knot = pos[k] - ground
+    safe = _decreasing_slope(orbit, k, knot, look)
     # Maximise cos(angle) = dot(d, look)/|d| within the scalar bracket.
     # Newton's method on its derivative multiplied by |d|^3 avoids arccos
     # roundoff near perfect alignment. Never evaluate outside coverage.
@@ -263,13 +288,25 @@ def _solve_block(orbit, pos, transformer, lon, lat, zenith, azimuth):
         dl, vl = _dot(d, look), _dot(v, look)
         slope = vl*dd - dl*dv
         curvature = _dot(acc, look)*dd + vl*dv - dl*(_dot(v, v) + _dot(d, acc))
-        step = np.divide(slope, curvature, out=np.zeros_like(t), where=curvature != 0)
+        safe &= curvature < 0
+        step = np.divide(slope, curvature, out=np.zeros_like(t), where=safe)
         updated = np.clip(t - step, low, high)
-        if np.array_equal(updated, t):
+        # A root between adjacent epoch floats can alternate between them.
+        converged = np.abs(updated - t) <= np.spacing(np.abs(t))
+        if converged.all():
             break
         t = updated
     d = orbit(t) - ground
-    return t, np.degrees(np.arccos(np.clip(_dot(d, look)/np.sqrt(_dot(d, d)), -1., 1.)))
+    cosine = _dot(d, look)/np.sqrt(_dot(d, d))
+    residual = np.degrees(np.arccos(np.clip(cosine, -1., 1.)))
+    # Allow roundoff in the two normalised dot products near a knot.
+    knot_cosine = _dot(knot, look)/np.sqrt(_dot(knot, knot))
+    safe &= converged & (cosine >= knot_cosine - 4*np.finfo(float).eps)
+    if not safe.all():
+        eph = (times, pos, orbit(times, 1) if velocities is None else velocities)
+        for i in np.flatnonzero(~safe):
+            t[i], residual[i] = imaging_time(eph, lon[i], lat[i], zenith[i], azimuth[i])
+    return t, residual
 
 
 def _detector_layers(raw, grids, band, detectors, mask, row_m, col_m, eph, datation):
@@ -291,7 +328,7 @@ def _detector_layers(raw, grids, band, detectors, mask, row_m, col_m, eph, datat
             for kind in ("zenith", "azimuth"):
                 layers[kind][y, x] = interpolate_grid(
                     grids[band, det, kind], row_m[y, 0], col_m[0, x], azimuth=kind == "azimuth")
-            valid = np.isfinite(layers["zenith"][y, x]) & np.isfinite(layers["azimuth"][y, x])
+            valid = np.isfinite(layers["zenith"][y, x])
             if not solve or not valid.any():
                 continue
             if orbit is None:
@@ -301,10 +338,13 @@ def _detector_layers(raw, grids, band, detectors, mask, row_m, col_m, eph, datat
                 transformer = Transformer.from_crs(4979, 4978, always_xy=True)
             if not times[0] <= datation[band, det]["utc_epoch"] <= times[-1]:
                 raise ValueError("band/detector datation outside provider ephemeris")
+            valid &= np.isfinite(layers["azimuth"][y, x])
+            if not valid.any():
+                continue
             y, x = y[valid], x[valid]
             layers["time"][y, x], layers["residual"][y, x] = _solve_block(
                 orbit, pos, transformer, raw.longitude.values[y, x], raw.latitude.values[y, x],
-                layers["zenith"][y, x], layers["azimuth"][y, x])
+                layers["zenith"][y, x], layers["azimuth"][y, x], velocities=vel)
     chunks = (512, 512)
     selected = da.from_array(mask.values, chunks=chunks) == np.array(detectors)[:, None, None]
     return {name: xr.DataArray(da.where(selected, da.from_array(values, chunks=chunks), np.nan),
@@ -318,6 +358,12 @@ def read_imagery(root, *, bands=None, bounds=None, collection=None, external_srf
     Missing MTD_TL/MTD_DS or detector masks produce explicit unknowns. External
     SRFs are separate entries supplied by callers, never substituted silently.
     For a multi-tile product choose an extracted single granule explicitly.
+
+    Centre and footprint coordinates share read-only NumPy storage across
+    bands. Make a deep copy to edit them. Masked per-detector view angles,
+    times and residuals use lazy arrays to avoid storing empty detector
+    planes. Select the desired subset and call .load() before .item() or
+    editing through .values, which otherwise produces a temporary array.
     """
     root = Path(root)
     product_path = root / "MTD_MSIL1C.xml"
@@ -460,11 +506,12 @@ def read_imagery(root, *, bands=None, bounds=None, collection=None, external_srf
                for p in parts):
             raise ValueError("native bands at the same resolution must share a grid")
         # Keep identical geometry shared across bands during concatenation.
-        for variable in ("longitude", "latitude", "footprint_longitude", "footprint_latitude"):
-            shared = parts[0][variable].chunk({"y": 512, "x": 512}).data
-            for part in parts:
-                part[variable].data = shared
-        combined[name] = xr.concat(parts, dim="band", data_vars="all", coords="minimal", compat="override", join="outer")
+        shared = ("longitude", "latitude", "footprint_longitude", "footprint_latitude")
+        variables = [v for v in parts[0].data_vars if v not in shared]
+        combined[name] = xr.concat(parts, dim="band", data_vars=variables, coords="minimal",
+                                   compat="override", join="outer")
+        for variable in shared:
+            combined[name][variable] = parts[0][variable].expand_dims(band=combined[name].band)
         # Attribute dictionaries cannot broadcast. Keep complete provenance keyed
         # by band; only identical attributes also appear at variable scope.
         for variable in combined[name].data_vars:
