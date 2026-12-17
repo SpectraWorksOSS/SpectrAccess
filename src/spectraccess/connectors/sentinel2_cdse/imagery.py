@@ -17,7 +17,7 @@ import xarray as xr
 
 from spectraccess.core.assumptions import AssumptionBasis, AssumptionRecord
 from spectraccess.core.imagery import describe, imagery, measurement_group, unknown
-from spectraccess.core.imagery.raster import read_band
+from spectraccess.core.imagery.raster import _read_band
 from .processing import processing_steps
 from .detectors import read_gml_mask
 
@@ -211,6 +211,107 @@ def imaging_time(eph, lon, lat, zenith_deg, azimuth_deg, *, anchor=None, height=
     return float(grid[j]), float(angles[j])
 
 
+def _dot(a, b):
+    return np.einsum("ij,ij->i", a, b)
+
+
+def _nearest_knot(pos, ground, look):
+    """Same angular search as imaging_time, pruning distant orbit knots."""
+    # Moving from the block centre to any pixel changes the direction to a
+    # knot by at most the angular radius of the enclosing sphere at that knot.
+    # Adding the spread of look directions bounds the change in LOS angle.
+    centre = ground.mean(axis=0)
+    radius = np.linalg.norm(ground - centre, axis=1).max()
+    delta = pos - centre
+    distance = np.linalg.norm(delta, axis=1)
+    direction = look[0]
+    spread = np.linalg.norm(look - direction, axis=1).max()
+    error = 2*np.arcsin(min(1., spread/2)) + np.arcsin(
+        radius / np.maximum(distance, max(radius, 1.)))
+    error[distance <= radius] = np.pi
+    angle = np.arccos(np.clip((delta @ direction) / distance, -1., 1.))
+    candidates = np.flatnonzero(angle - error <= (angle + error).min() + 1e-7)
+    best = np.full(len(look), -np.inf)
+    index = np.zeros(len(look), dtype=int)
+    for k in candidates:
+        d = pos[k] - ground
+        cosine = _dot(d, look) / np.sqrt(_dot(d, d))
+        better = cosine > best
+        index[better] = k
+        np.maximum(best, cosine, out=best)
+    return index
+
+
+def _solve_block(orbit, pos, transformer, lon, lat, zenith, azimuth):
+    ground = np.column_stack(transformer.transform(lon, lat, np.zeros_like(lon)))
+    lo, la, z, a = np.radians([lon, lat, zenith, azimuth])
+    east, north, up = np.sin(z)*np.sin(a), np.sin(z)*np.cos(a), np.cos(z)
+    radial = up*np.cos(la) - north*np.sin(la)
+    look = np.column_stack((radial*np.cos(lo) - east*np.sin(lo),
+                            radial*np.sin(lo) + east*np.cos(lo),
+                            up*np.sin(la) + north*np.cos(la)))
+    times = orbit.x
+    k = _nearest_knot(pos, ground, look)
+    low, high = times[np.maximum(k-1, 0)], times[np.minimum(k+1, len(times)-1)]
+    t = times[k]
+    # Maximise cos(angle) = dot(d, look)/|d| within the scalar bracket.
+    # Newton's method on its derivative multiplied by |d|^3 avoids arccos
+    # roundoff near perfect alignment. Never evaluate outside coverage.
+    for _ in range(8):
+        d, v, acc = orbit(t) - ground, orbit(t, 1), orbit(t, 2)
+        dd, dv = _dot(d, d), _dot(d, v)
+        dl, vl = _dot(d, look), _dot(v, look)
+        slope = vl*dd - dl*dv
+        curvature = _dot(acc, look)*dd + vl*dv - dl*(_dot(v, v) + _dot(d, acc))
+        step = np.divide(slope, curvature, out=np.zeros_like(t), where=curvature != 0)
+        updated = np.clip(t - step, low, high)
+        if np.array_equal(updated, t):
+            break
+        t = updated
+    d = orbit(t) - ground
+    return t, np.degrees(np.arccos(np.clip(_dot(d, look)/np.sqrt(_dot(d, d)), -1., 1.)))
+
+
+def _detector_layers(raw, grids, band, detectors, mask, row_m, col_m, eph, datation):
+    """Evaluate native pixels once. Expand the masked detector axis on demand."""
+    import dask.array as da
+    from pyproj import Transformer
+    from scipy.interpolate import CubicHermiteSpline
+
+    times, pos, vel = eph
+    solve = len(times) >= 3 and all((band, d) in datation for d in detectors)
+    layers = {kind: np.full(mask.shape, np.nan) for kind in ("zenith", "azimuth")}
+    if solve:
+        layers.update(time=np.full(mask.shape, np.nan), residual=np.full(mask.shape, np.nan))
+    orbit = None
+    for det in detectors:
+        indices = np.flatnonzero(mask.values == det)
+        for start in range(0, indices.size, 32768):
+            y, x = np.unravel_index(indices[start:start+32768], mask.shape)
+            for kind in ("zenith", "azimuth"):
+                layers[kind][y, x] = interpolate_grid(
+                    grids[band, det, kind], row_m[y, 0], col_m[0, x], azimuth=kind == "azimuth")
+            valid = np.isfinite(layers["zenith"][y, x]) & np.isfinite(layers["azimuth"][y, x])
+            if not solve or not valid.any():
+                continue
+            if orbit is None:
+                if np.any(np.diff(times) <= 0):
+                    raise ValueError("at least three increasing ephemeris points required")
+                orbit = CubicHermiteSpline(times, pos, vel)
+                transformer = Transformer.from_crs(4979, 4978, always_xy=True)
+            if not times[0] <= datation[band, det]["utc_epoch"] <= times[-1]:
+                raise ValueError("band/detector datation outside provider ephemeris")
+            y, x = y[valid], x[valid]
+            layers["time"][y, x], layers["residual"][y, x] = _solve_block(
+                orbit, pos, transformer, raw.longitude.values[y, x], raw.latitude.values[y, x],
+                layers["zenith"][y, x], layers["azimuth"][y, x])
+    chunks = (512, 512)
+    selected = da.from_array(mask.values, chunks=chunks) == np.array(detectors)[:, None, None]
+    return {name: xr.DataArray(da.where(selected, da.from_array(values, chunks=chunks), np.nan),
+                               dims=("detector", "y", "x"), coords=dict(mask.coords, detector=detectors))
+            for name, values in layers.items()}
+
+
 def read_imagery(root, *, bands=None, bounds=None, collection=None, external_srfs=None):
     """Read L1C SAFE native groups. Bounds are lon/lat, read before evaluation.
 
@@ -240,9 +341,10 @@ def read_imagery(root, *, bands=None, bounds=None, collection=None, external_srf
     selected = list(bands) if bands is not None else [b for b in BANDS if b in files]
     unit_el = product.find(".//SPACECRAFT_NAME")
     unit = unit_el.text if unit_el is not None else "unstated"
+    geometry = {}
     groups = {}
     for band in selected:
-        raw = read_band(files[band], bounds=bounds)
+        raw = _read_band(files[band], bounds=bounds, geometry=geometry)
         from affine import Affine
         transform = Affine(*json.loads(raw.attrs["transform"]))
         resolution = int(round(abs(transform.a)))
@@ -309,7 +411,7 @@ def read_imagery(root, *, bands=None, bounds=None, collection=None, external_srf
         mask_paths = list(root.rglob(f"MSK_DETFOO_{band}.jp2"))
         mask = None
         if len(mask_paths) == 1:
-            candidate = read_band(mask_paths[0], bounds=bounds)
+            candidate = _read_band(mask_paths[0], bounds=bounds, geometry=None)
             if candidate.attrs["transform"] == raw.attrs["transform"] and candidate.dn.shape == raw.dn.shape:
                 mask = candidate.dn
                 group["detector_index"] = describe(mask, basis="published", source=str(mask_paths[0]), units="1")
@@ -321,31 +423,24 @@ def read_imagery(root, *, bands=None, bounds=None, collection=None, external_srf
                 group["detector_index"] = describe(mask, basis="evaluated_from_provider_model", source=str(gml_paths[0]),
                     units="1", evaluation="provider polygons rasterised at native pixel centres")
         if detectors:
-            arrays = {}
+            arrays = (_detector_layers(raw, grids, band, detectors, mask, row_m, col_m, eph, datation)
+                      if mask is not None else {})
             for kind in ("zenith", "azimuth"):
-                values = np.stack([interpolate_grid(grids[(band, d, kind)], row_m, col_m,
-                                                   azimuth=kind == "azimuth") for d in detectors])
-                arrays[kind] = xr.DataArray(values, dims=("detector", "y", "x"), coords=dict(coords, detector=detectors))
-                if mask is not None:
-                    arrays[kind] = arrays[kind].where(arrays[kind].detector == mask)
+                if mask is None:
+                    values = np.stack([interpolate_grid(grids[(band, d, kind)], row_m, col_m,
+                                                        azimuth=kind == "azimuth") for d in detectors])
+                    arrays[kind] = xr.DataArray(values, dims=("detector", "y", "x"),
+                                                coords=dict(coords, detector=detectors))
                 group["view_" + kind] = describe(arrays[kind], basis="interpolated_from_provider_grid",
                     source=str(tiles[0]), units="degree", interpolation="bilinear per detector; no filling")
-            if mask is not None and len(eph[0]) >= 3 and all((band, d) in datation for d in detectors):
-                times = np.full(arrays["zenith"].shape, np.nan)
-                residuals = np.full_like(times, np.nan)
-                for di, det in enumerate(detectors):
-                    for iy, ix in np.argwhere(np.isfinite(arrays["zenith"].values[di])):
-                        times[di, iy, ix], residuals[di, iy, ix] = imaging_time(
-                            eph, float(raw.longitude[iy, ix]), float(raw.latitude[iy, ix]),
-                            arrays["zenith"].values[di, iy, ix], arrays["azimuth"].values[di, iy, ix],
-                            anchor=datation[(band, det)]["utc_epoch"])
-                group["time"] = describe(xr.DataArray(times, dims=arrays["zenith"].dims, coords=arrays["zenith"].coords),
+            if "time" in arrays:
+                group["time"] = describe(arrays["time"],
                     basis="evaluated_from_provider_model", assumptions=[TIME_ASSUMPTION],
                     relative_band_delay_check_envelope_s=0.05,
                     absolute_time_uncertainty="unknown",
                     source="MTD_DS GPS_Point + Band_Time_Stamp; MTD_TL angles", units="seconds since 1970-01-01 00:00:00 UTC")
-                group["time_los_residual"] = xr.DataArray(residuals, dims=arrays["zenith"].dims, coords=arrays["zenith"].coords,
-                                                               attrs={"units": "degree", "meaning": "fit residual, not uncertainty"})
+                group["time_los_residual"] = arrays["residual"].assign_attrs(
+                    units="degree", meaning="fit residual, not uncertainty")
             else:
                 group["time"] = unknown("ephemeris, band/detector datation or native detector mask missing")
         else:
@@ -364,6 +459,11 @@ def read_imagery(root, *, bands=None, bounds=None, collection=None, external_srf
                p.attrs["crs"] != parts[0].attrs["crs"] or p.toa_reflectance.shape[1:] != parts[0].toa_reflectance.shape[1:]
                for p in parts):
             raise ValueError("native bands at the same resolution must share a grid")
+        # Keep identical geometry shared across bands during concatenation.
+        for variable in ("longitude", "latitude", "footprint_longitude", "footprint_latitude"):
+            shared = parts[0][variable].chunk({"y": 512, "x": 512}).data
+            for part in parts:
+                part[variable].data = shared
         combined[name] = xr.concat(parts, dim="band", data_vars="all", coords="minimal", compat="override", join="outer")
         # Attribute dictionaries cannot broadcast. Keep complete provenance keyed
         # by band; only identical attributes also appear at variable scope.

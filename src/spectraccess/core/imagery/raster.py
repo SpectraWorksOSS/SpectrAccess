@@ -10,8 +10,13 @@ from .model import describe
 
 def read_band(path, *, bounds=None):
     """Read one local band, optionally only a whole-pixel geographic window."""
+    return _read_band(path, bounds=bounds, geometry={})
+
+
+def _read_band(path, *, bounds, geometry):
+    """Share geometry within a read, or skip it for mask-only windows."""
     import rasterio
-    from rasterio.warp import transform_bounds, transform
+    from rasterio.warp import transform_bounds
     from rasterio.windows import Window, from_bounds
 
     with rasterio.open(path) as src:
@@ -30,26 +35,38 @@ def read_band(path, *, bounds=None):
                             min(src.height, bottom) - max(0, top))
         value = src.read(1, window=window, masked=True).astype(float).filled(np.nan)
         t = src.window_transform(window)
-        rows, cols = np.indices(value.shape)
-        centre_x, centre_y = t * (cols + .5, rows + .5)
-        lon, lat = transform(src.crs, "EPSG:4326", centre_x.ravel(), centre_y.ravel())
         data = xr.Dataset({"dn": (("y", "x"), value)}, coords={
             "y": np.arange(value.shape[0]) + int(window.row_off),
             "x": np.arange(value.shape[1]) + int(window.col_off),
         }, attrs={"crs": src.crs.to_string(), "transform": json.dumps(list(t)[:6]),
                   "source": str(path)})
-        for name, values, units in (("longitude", lon, "degrees_east"),
-                                    ("latitude", lat, "degrees_north")):
-            data[name] = describe(xr.DataArray(np.asarray(values).reshape(value.shape), dims=("y", "x")),
-                                  basis="evaluated_from_provider_model", source=str(path), units=units)
-        corners = []
-        for dc, dr in ((0, 0), (1, 0), (1, 1), (0, 1)):
-            cx, cy = t * (cols + dc, rows + dr)
-            lo, la = transform(src.crs, "EPSG:4326", cx.ravel(), cy.ravel())
-            corners.append((np.asarray(lo).reshape(value.shape), np.asarray(la).reshape(value.shape)))
-        for i, name in enumerate(("footprint_longitude", "footprint_latitude")):
-            data[name] = describe(xr.DataArray(np.stack([c[i] for c in corners], axis=-1),
-                                               dims=("y", "x", "vertex")),
-                                  basis="evaluated_from_provider_model", source=str(path),
-                                  units="degrees_east" if i == 0 else "degrees_north")
+        if geometry is None:
+            return data
+        key = (src.crs, t, value.shape)
+        if key not in geometry:
+            geometry[key] = _coordinates(src.crs, t, value.shape)
+        for name, array in geometry[key].items():
+            data[name] = describe(array, basis="evaluated_from_provider_model", source=str(path),
+                                  units="degrees_east" if "longitude" in name else "degrees_north")
         return data
+
+
+def _coordinates(crs, transform, shape):
+    from pyproj import Transformer
+
+    project = Transformer.from_crs(crs, 4326, always_xy=True)
+    rows, cols = shape
+
+    def grid(offset, extra):
+        x, y = transform * (np.arange(cols + extra)[None, :] + offset,
+                            np.arange(rows + extra)[:, None] + offset)
+        return project.transform(x, y)
+
+    centres = grid(.5, 0)
+    vertices = grid(0, 1)
+    result = {}
+    for name, centre, v in zip(("longitude", "latitude"), centres, vertices):
+        result[name] = xr.DataArray(centre, dims=("y", "x"))
+        corners = np.stack((v[:-1, :-1], v[:-1, 1:], v[1:, 1:], v[1:, :-1]), axis=-1)
+        result["footprint_" + name] = xr.DataArray(corners, dims=("y", "x", "vertex"))
+    return result

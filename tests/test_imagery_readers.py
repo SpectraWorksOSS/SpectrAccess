@@ -128,6 +128,46 @@ def test_s2_quantity_layers_and_sun_assumption(tmp_path, tile):
         assert validate(reopened) == []
 
 
+def test_s2_solves_masked_pixels_in_blocks(tmp_path, monkeypatch):
+    import xml.etree.ElementTree as ET
+    import spectraccess.connectors.sentinel2_cdse.imagery as s2
+
+    root = safe(tmp_path)
+    granule = root / "GRANULE/synthetic"
+    tile = xml(granule / "MTD_TL.xml")
+    detectors = []
+    for grid in tile.iter("Viewing_Incidence_Angles_Grids"):
+        if grid.attrib["bandId"] == "1":
+            detectors.append(int(grid.attrib["detectorId"]))
+            for row in grid.iter("VALUES"):
+                row.text = " ".join(["5"] * len(row.text.split()))
+    ET.ElementTree(tile).write(granule / "MTD_TL.xml", encoding="utf-8")
+    strip = root / "DATASTRIP/synthetic/MTD_DS.xml"
+    strip.parent.mkdir(parents=True)
+    shutil.copyfile(FIXTURES / "20240501_MTD_DS.xml", strip)
+    origin = (float(text(tile, "Geoposition/ULX")), float(text(tile, "Geoposition/ULY")))
+    mask = np.zeros((300, 300), dtype="uint8")
+    mask[:, 1:150], mask[:, 150:] = detectors[:2]
+    raster(granule / "test_B02.jp2", np.full(mask.shape, 2000, dtype="uint16"), origin=origin)
+    raster(granule / "MSK_DETFOO_B02.jp2", mask, origin=origin)
+
+    calls = []
+    solve = s2._solve_block
+
+    def counted(*args):
+        calls.append(len(args[-1]))
+        return solve(*args)
+
+    monkeypatch.setattr(s2, "_solve_block", counted)
+    monkeypatch.setattr(s2, "imaging_time", lambda *a, **kw: pytest.fail("scalar solve"))
+    group = read_s2(root, bands=["B02"])["/measurements/r10m"]
+    assert sum(calls) == np.count_nonzero(mask)
+    assert len(calls) == 4
+    for name in ("time", "time_los_residual"):
+        np.testing.assert_array_equal(np.isfinite(group[name].values[0]),
+                                      group.detector.values[:, None, None] == mask)
+
+
 def emit(tmp_path):
     rad = tmp_path / "rad.nc"
     obs = tmp_path / "obs.nc"
