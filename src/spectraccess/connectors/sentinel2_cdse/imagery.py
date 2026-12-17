@@ -33,6 +33,15 @@ SUN_CLIP = AssumptionRecord(
     "https://sentiwiki.copernicus.eu/web/s2-products", AssumptionBasis.DOCUMENTED,
     "Provider revises its published sun-zenith convention.",
 )
+EDGE_ASSUMPTION = AssumptionRecord(
+    "s2_detector_edge", "Where view_extrapolated is 1, fit local planes to east/up and "
+    "north/up on paired nodes of this detector within 2.5 grid steps of cell centre. "
+    "view_extrapolation_distance is distance to nearest paired node, limited to one "
+    "cell diagonal. Synthetic maxima on 3300 strip-edge samples with 5 km grids: "
+    "0.00015 degree zenith, 0.0024 degree azimuth, 0.000022 s LOS time. "
+    "These are test results, not bounds on provider data.", AssumptionBasis.OPERATOR_DECLARED,
+    "Provider supplies per-pixel directions or validated edge errors.",
+)
 TIME_ASSUMPTION = AssumptionRecord(
     "s2_los_time", "L1C pixel LOS inversion through a cubic Hermite provider orbit, "
     "checked against band/detector datation coverage. LOS uses WGS84 ellipsoid height 0 m; "
@@ -309,6 +318,55 @@ def _solve_block(orbit, pos, transformer, lon, lat, zenith, azimuth, *, velociti
     return t, residual
 
 
+def _edge_directions(zenith, azimuth):
+    """Build local tangent-plane fits only for incomplete detector cells."""
+    from scipy.spatial import cKDTree
+
+    z, dy, dx = zenith
+    a = azimuth[0]
+    if z.shape != a.shape or (dy, dx) != azimuth[1:]:
+        return None
+    valid = np.isfinite(z) & np.isfinite(a) & (z >= 0) & (z < 90)
+    nodes = np.argwhere(valid)
+    if len(nodes) < 3 or valid.all():
+        return None
+    tree = cKDTree(nodes * (dy, dx))
+    # Divide horizontal look components by up. These slopes vary nearly
+    # linearly across track, even when the bearing swings through north.
+    bearing = np.radians(a[valid])
+    slopes = np.tan(np.radians(z[valid]))[:, None] * np.column_stack(
+        (np.sin(bearing), np.cos(bearing)))
+    shape = np.array(z.shape) - 1
+    planes = np.full((*shape, 3, 2), np.nan)
+    for row, col in np.ndindex(*shape):
+        if valid[row:row+2, col:col+2].all():
+            continue
+        offsets = nodes - (row + .5, col + .5)
+        nearby = np.sum(offsets**2, axis=1) <= 2.5**2
+        if nearby.sum() < 3:
+            continue
+        design = np.column_stack((np.ones(nearby.sum()), offsets[nearby]))
+        fit, _, rank, _ = np.linalg.lstsq(design, slopes[nearby], rcond=None)
+        if rank == 3:
+            planes[row, col] = fit
+
+    def evaluate(rows, cols):
+        points = np.column_stack((rows, cols))
+        ij = points / (dy, dx)
+        cells = np.clip(ij.astype(int), 0, shape - 1)
+        coefficients = planes[tuple(cells.T)]
+        offsets = ij - cells - .5
+        east, north = (coefficients[:, 0] + np.einsum(
+            "ij,ijk->ik", offsets, coefficients[:, 1:])).T
+        distance = tree.query(points)[0]
+        supported = ((ij >= 0) & (ij <= shape)).all(axis=1) & (distance <= np.hypot(dy, dx))
+        supported &= np.isfinite(east) & np.isfinite(north)
+        return (supported, np.degrees(np.arctan(np.hypot(east, north))),
+                np.degrees(np.arctan2(east, north)) % 360, distance)
+
+    return evaluate
+
+
 def _detector_layers(raw, grids, band, detectors, mask, row_m, col_m, eph, datation):
     """Evaluate native pixels once. Expand the masked detector axis on demand."""
     import dask.array as da
@@ -318,16 +376,34 @@ def _detector_layers(raw, grids, band, detectors, mask, row_m, col_m, eph, datat
     times, pos, vel = eph
     solve = len(times) >= 3 and all((band, d) in datation for d in detectors)
     layers = {kind: np.full(mask.shape, np.nan) for kind in ("zenith", "azimuth")}
+    layers["reach"] = np.full(mask.shape, np.nan, dtype=np.float32)
     if solve:
         layers.update(time=np.full(mask.shape, np.nan), residual=np.full(mask.shape, np.nan))
+    used_edge = False
     orbit = None
     for det in detectors:
         indices = np.flatnonzero(mask.values == det)
+        edge = None
+        checked = False
         for start in range(0, indices.size, 32768):
             y, x = np.unravel_index(indices[start:start+32768], mask.shape)
             for kind in ("zenith", "azimuth"):
                 layers[kind][y, x] = interpolate_grid(
                     grids[band, det, kind], row_m[y, 0], col_m[0, x], azimuth=kind == "azimuth")
+            complete = np.isfinite(layers["zenith"][y, x]) & np.isfinite(layers["azimuth"][y, x])
+            layers["reach"][y, x] = np.where(complete, -1, np.nan)
+            if not complete.all():
+                if not checked:
+                    edge = _edge_directions(grids[band, det, "zenith"], grids[band, det, "azimuth"])
+                    checked = True
+                if edge is not None:
+                    r, c = y[~complete], x[~complete]
+                    ok, z, a, distance = edge(row_m[r, 0], col_m[0, c])
+                    used_edge |= bool(ok.any())
+                    r, c = r[ok], c[ok]
+                    layers["zenith"][r, c] = z[ok]
+                    layers["azimuth"][r, c] = a[ok]
+                    layers["reach"][r, c] = distance[ok]
             valid = np.isfinite(layers["zenith"][y, x])
             if not solve or not valid.any():
                 continue
@@ -347,9 +423,16 @@ def _detector_layers(raw, grids, band, detectors, mask, row_m, col_m, eph, datat
                 layers["zenith"][y, x], layers["azimuth"][y, x], velocities=vel)
     chunks = (512, 512)
     selected = da.from_array(mask.values, chunks=chunks) == np.array(detectors)[:, None, None]
-    return {name: xr.DataArray(da.where(selected, da.from_array(values, chunks=chunks), np.nan),
+    arrays = {name: xr.DataArray(da.where(selected, da.from_array(values, chunks=chunks), np.nan),
                                dims=("detector", "y", "x"), coords=dict(mask.coords, detector=detectors))
-            for name, values in layers.items()}
+              for name, values in layers.items()}
+    # A pixel can coincide with a valid node in an incomplete cell. Keep a
+    # separate flag so zero distance cannot hide use of the fitted plane.
+    reach = arrays.pop("reach")
+    arrays["view_extrapolated"] = (reach >= 0).astype("float32").where(reach.notnull())
+    arrays["view_extrapolation_distance"] = reach.where(reach >= 0)
+    arrays["view_extrapolated"].attrs["has_estimates"] = int(used_edge)
+    return arrays
 
 
 def read_imagery(root, *, bands=None, bounds=None, collection=None, external_srfs=None):
@@ -471,17 +554,31 @@ def read_imagery(root, *, bands=None, bounds=None, collection=None, external_srf
         if detectors:
             arrays = (_detector_layers(raw, grids, band, detectors, mask, row_m, col_m, eph, datation)
                       if mask is not None else {})
+            assumptions = []
+            if mask is not None:
+                if arrays["view_extrapolated"].attrs["has_estimates"]:
+                    assumptions.append(EDGE_ASSUMPTION)
+                group["view_extrapolated"] = describe(arrays["view_extrapolated"],
+                    basis="evaluated_from_provider_model", source=str(tiles[0]), units="1",
+                    assumptions=assumptions, meaning="0 bilinear, 1 local direction fit, NaN unavailable")
+                group["view_extrapolation_distance"] = describe(arrays["view_extrapolation_distance"],
+                    basis="evaluated_from_provider_model", source=str(tiles[0]), units="m",
+                    assumptions=assumptions, meaning="distance to nearest paired detector node for fitted pixels")
+
             for kind in ("zenith", "azimuth"):
                 if mask is None:
                     values = np.stack([interpolate_grid(grids[(band, d, kind)], row_m, col_m,
                                                         azimuth=kind == "azimuth") for d in detectors])
                     arrays[kind] = xr.DataArray(values, dims=("detector", "y", "x"),
                                                 coords=dict(coords, detector=detectors))
-                group["view_" + kind] = describe(arrays[kind], basis="interpolated_from_provider_grid",
-                    source=str(tiles[0]), units="degree", interpolation="bilinear per detector; no filling")
+                group["view_" + kind] = describe(arrays[kind],
+                    basis="evaluated_from_provider_model" if assumptions else "interpolated_from_provider_grid",
+                    source=str(tiles[0]), units="degree", assumptions=assumptions,
+                    interpolation=("bilinear per detector with local fits where view_extrapolated is 1"
+                                   if assumptions else "bilinear per detector; no filling"))
             if "time" in arrays:
                 group["time"] = describe(arrays["time"],
-                    basis="evaluated_from_provider_model", assumptions=[TIME_ASSUMPTION],
+                    basis="evaluated_from_provider_model", assumptions=[TIME_ASSUMPTION, *assumptions],
                     relative_band_delay_check_envelope_s=0.05,
                     absolute_time_uncertainty="unknown",
                     source="MTD_DS GPS_Point + Band_Time_Stamp; MTD_TL angles", units="seconds since 1970-01-01 00:00:00 UTC")
@@ -494,8 +591,12 @@ def read_imagery(root, *, bands=None, bounds=None, collection=None, external_srf
                 group[name] = unknown("MTD_TL per-band/detector angle grids missing")
         if "detector_index" not in group:
             group["detector_index"] = unknown("native detector mask missing", units="1")
+        for name, unit in (("view_extrapolated", "1"), ("view_extrapolation_distance", "m")):
+            if name not in group:
+                group[name] = unknown("native detector mask or view grids missing", units=unit)
         # Every evaluated descriptor is band-specific before native-grid concat.
-        for name in ("view_zenith", "view_azimuth", "time", "detector_index", "time_los_residual"):
+        for name in ("view_zenith", "view_azimuth", "time", "detector_index", "time_los_residual",
+                     "view_extrapolated", "view_extrapolation_distance"):
             if name in group:
                 group[name] = group[name].expand_dims(band=[band])
         groups.setdefault(f"r{resolution}m", []).append(group)

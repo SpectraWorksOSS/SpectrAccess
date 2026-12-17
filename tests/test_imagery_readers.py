@@ -170,6 +170,48 @@ def test_s2_solves_masked_pixels_in_blocks(tmp_path, monkeypatch):
                                       group.detector.values[:, None, None] == mask)
 
 
+def test_s2_detector_edge_geometry(tmp_path):
+    import xml.etree.ElementTree as ET
+
+    root = safe(tmp_path)
+    granule = root / "GRANULE/synthetic"
+    tile = xml(granule / "MTD_TL.xml")
+    detectors = []
+    for grid in tile.iter("Viewing_Incidence_Angles_Grids"):
+        if grid.attrib["bandId"] != "1":
+            continue
+        detectors.append(int(grid.attrib["detectorId"]))
+        for row in grid.iter("VALUES"):
+            values = ["5" if len(detectors) == 1 else "12"] * len(row.text.split())
+            if len(detectors) == 1:
+                values[0] = "NaN"
+            row.text = " ".join(values)
+    ET.ElementTree(tile).write(granule / "MTD_TL.xml", encoding="utf-8")
+    strip = root / "DATASTRIP/synthetic/MTD_DS.xml"
+    strip.parent.mkdir(parents=True)
+    shutil.copyfile(FIXTURES / "20240501_MTD_DS.xml", strip)
+    origin = (float(text(tile, "Geoposition/ULX")), float(text(tile, "Geoposition/ULY")))
+    raster(granule / "MSK_DETFOO_B02.jp2", np.array([detectors[:2], [0, 0]], dtype="uint8"),
+           origin=origin)
+    tree = read_s2(root, bands=["B02"])
+    assert validate(tree) == []
+    group = tree["/measurements/r10m"].to_dataset().compute()
+    edge = group.sel(detector=detectors[0]).isel(band=0, y=0, x=0)
+    assert edge.view_extrapolated == 1
+    assert float(edge.view_extrapolation_distance) == pytest.approx(np.hypot(4995, 5))
+    for name in ("view_zenith", "view_azimuth", "time"):
+        assert json.loads(edge[name].attrs["assumptions"])[-1]["assumption_id"] == "s2_detector_edge"
+    assert float(edge.view_zenith) == pytest.approx(5.)
+    assert float(edge.view_azimuth) == pytest.approx(5.)
+    assert np.isfinite(edge.time)
+    assert np.isnan(group.view_extrapolated.isel(y=1)).all()
+    assert np.isnan(group.view_zenith.sel(detector=detectors[1]).isel(y=0, x=0)).all()
+    interior = group.sel(detector=detectors[1]).isel(band=0, y=0, x=1)
+    assert interior.view_extrapolated == 0
+    assert np.isnan(interior.view_extrapolation_distance)
+    assert float(interior.view_zenith) == 12.
+
+
 def test_s2_geometry_shared_with_distinct_sources(tmp_path, monkeypatch):
     from spectraccess.core.imagery import raster as raster_module
 

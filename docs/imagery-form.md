@@ -217,6 +217,43 @@ The assumption basis and descriptor value basis are separate vocabularies.
 Assumptions and structured processing parameters are JSON attributes for
 portable serialization. Unknown extra fields are accepted by the validator.
 
+### Sentinel-2 detector edges and time
+
+For pixels assigned to a detector, `view_extrapolated` is 0 for ordinary
+bilinear interpolation (circular for azimuth), 1 for a local direction fit,
+and NaN when no direction pair is available. For fitted pixels only,
+`view_extrapolation_distance` gives the map distance in metres to the nearest
+valid zenith/azimuth pair on that band's detector grid. Both fields use
+`(band, detector, y, x)` where evaluated. Missing masks or grids give unknown
+descriptors. Without a mask the reader still returns the original per-detector
+interpolations where possible, with no edge estimates.
+
+If a corner is missing, the reader fits planes to the east/up and north/up
+ratios of the look vector and recovers both angles at the pixel. This keeps
+the fit smooth when azimuth changes rapidly near nadir. It needs at least
+three non-collinear paired nodes within 2.5 grid steps of the cell centre,
+and a paired node within one cell diagonal of the pixel. It stays inside
+the tile grid. It never uses another detector or band.
+
+When a band uses any fits, `view_extrapolated` carries `has_estimates=1`
+(0 otherwise for evaluated bands). Its angle basis becomes
+`evaluated_from_provider_model`. Check the pixel flag for the method used
+and the band's `s2_detector_edge` assumption on the angles, flag, distance
+and evaluated time. Complete cells retain the original arithmetic.
+
+The synthetic check in `tests/test_sentinel2_time.py` samples both edges of
+oblique strips on 23 by 23 grids at 5 km spacing, using a circular orbit
+at 786 km and three cross-track offsets. Maximum absolute differences from
+known directions and times are rounded up below. Azimuth uses the shorter
+arc. These results describe the synthetic geometry only. Provider angle
+errors, terrain and real orbit errors are outside this check.
+
+| Nearest node (km) | Pixels | Zenith (degrees) | Azimuth (degrees) | Time (microseconds) |
+| --- | ---: | ---: | ---: | ---: |
+| 0 to <2.5 | 741 | 0.000060 | 0.00145 | 13 |
+| 2.5 to <5 | 2109 | 0.000149 | 0.00231 | 22 |
+| 5 to one diagonal | 450 | 0.000125 | 0.00106 | 21 |
+
 S2 time evaluates a cubic-Hermite provider orbit against each pixel's band and
 detector LOS, checking band/detector datation against orbit coverage.
 LOS evaluation uses WGS84 ellipsoid height zero, declared in its assumption.

@@ -93,3 +93,77 @@ def test_missing_azimuth_or_unassigned_pixel_stays_unknown(detector, anchor):
                                  eph, {("B02", 1): {"utc_epoch": anchor}})
     for kind in ("time", "residual"):
         assert np.isnan(layers[kind].values).all()
+
+
+def test_detector_edge_error_by_distance():
+    '''Oblique strips on a 110 km tile, including a near-nadir crossing.'''
+    from scipy.spatial import cKDTree
+
+    transform = Transformer.from_crs(4979, 4978, always_xy=True)
+    t = np.arange(-30., 31., 2.)
+    radius = 6378137. + 786000.
+    rate = 7500. / radius
+    pos = radius * np.column_stack((np.cos(rate*t), np.zeros_like(t), np.sin(rate*t)))
+    vel = 7500. * np.column_stack((-np.sin(rate*t), np.zeros_like(t), np.cos(rate*t)))
+    orbit = CubicHermiteSpline(1714564800. + t, pos, vel)
+
+    def truth(y, x, offset):
+        lon = (x - 55000 + offset) / 111320
+        lat = (55000 - y) / 110574
+        seconds = (55000 - y + 450 + .015*(x - 55000)) / 6650
+        seconds += 1714564800.
+        ground = np.stack(transform.transform(lon, lat, np.zeros_like(lat)), axis=-1)
+        u, v, w = np.moveaxis(orbit(seconds) - ground, -1, 0)
+        lo, la = np.radians([lon, lat])
+        east = v*np.cos(lo) - u*np.sin(lo)
+        radial = u*np.cos(lo) + v*np.sin(lo)
+        north = w*np.cos(la) - radial*np.sin(la)
+        up = w*np.sin(la) + radial*np.cos(la)
+        return (lon, lat, np.degrees(np.arctan2(np.hypot(east, north), up)),
+                np.degrees(np.arctan2(east, north)) % 360, seconds)
+
+    errors = []
+    gy, gx = np.mgrid[:23, :23] * 5000.
+    for offset in (-110000, 11000, 110000):
+        _, _, z, a, _ = truth(gy, gx, offset)
+        strip = np.abs(gx - 55000 - .18*(gy - 55000)) <= 11500
+        edge = s2._edge_directions(*[(np.where(strip, angle, np.nan), 5000., 5000.)
+                                     for angle in (z, a)])
+        y = np.arange(5., 110000, 100.)
+        x = 55000 + .18*(y - 55000) + np.where(np.arange(y.size) % 2, 12495, -12495)
+        ok, zen, azi, reach = edge(y, x)
+        assert ok.all()
+        lon, lat, tz, ta, seconds = truth(y, x, offset)
+        nearest = cKDTree(np.column_stack((gy[strip], gx[strip]))).query(np.column_stack((y, x)))[1]
+        row = [reach]
+        for zz, aa in ((zen, azi), (z[strip][nearest], a[strip][nearest])):
+            solved, _ = s2._solve_block(orbit, pos, transform, lon, lat, zz, aa)
+            row.extend((abs(zz - tz), abs((aa - ta + 180) % 360 - 180), abs(solved - seconds)))
+        errors.append(np.column_stack(row))
+    data = np.vstack(errors)
+    for lower, upper in ((0, 2500), (2500, 5000), (5000, 7072)):
+        sample = data[(data[:, 0] >= lower) & (data[:, 0] < upper)]
+        print(lower, upper, len(sample), "max errors (zenith, azimuth, seconds), fit then nearest",
+              sample[:, 1:].max(axis=0))
+    assert np.all(data[:, 1:4].max(axis=0) < [0.00015, 0.0024, 0.000022])
+    assert np.all(data[:, 1:4].max(axis=0) < data[:, 4:].max(axis=0))
+
+
+def test_detector_edge_preserves_complete_cells_and_refuses_unsupported_points():
+    z = np.array([[1., 2., np.nan], [3., 4., np.nan], [5., 6., np.nan]])
+    a = np.array([[359., 1., np.nan], [357., 3., np.nan], [355., 5., np.nan]])
+    grids = {("B02", 1, kind): (values, 5000., 5000.)
+             for kind, values in (("zenith", z), ("azimuth", a))}
+    rows = np.array([[25.], [5700.]])
+    cols = np.array([[45., 3500., 6500., 10005.]])
+    mask = xr.DataArray(np.ones((2, 4)), dims=("y", "x"))
+    layers = s2._detector_layers(None, grids, "B02", [1], mask, rows, cols, ([], [], []), {})
+    for kind in ("zenith", "azimuth"):
+        expected = s2.interpolate_grid(grids["B02", 1, kind], rows, cols, azimuth=kind == "azimuth")
+        actual = layers[kind].values[0]
+        np.testing.assert_array_equal(actual[:, :2].view("uint64"), expected[:, :2].view("uint64"))
+        assert np.isfinite(actual[:, 2]).all()
+        assert np.isnan(actual[:, 3]).all()
+    z[:, 1] = np.nan
+    evaluate = s2._edge_directions(grids["B02", 1, "zenith"], grids["B02", 1, "azimuth"])
+    assert not evaluate([25.], [45.])[0].any()  # only collinear support
